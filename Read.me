@@ -1,0 +1,169 @@
+# LuggageShare
+
+A marketplace where passengers on the **same domestic flight** can buy and sell
+unused check-in baggage allowance — cheaper than airline excess fees, with
+airline approval and payment held in escrow until check-in.
+
+Built as a single **Next.js 15** app (frontend + API in one deployable), so it
+runs entirely on **free tiers**: Vercel Hobby for hosting and Neon for Postgres.
+
+---
+
+## Features
+
+- **Three roles**, each with its own dashboard and server-side access control:
+  - **Passenger** — verify identity, link bookings by PNR, buy/sell allowance, wallet, history, notifications.
+  - **Airline partner** — approve/reject transfers, simulate check-in, set baggage rules, view commission reports.
+  - **Admin** — analytics, user management, dispute resolution, airline onboarding.
+- **Escrow payments** — a buyer's money is held and only released to the seller after **both** passengers check in. Airline commission and platform fee are split automatically. All money movement is an append-only wallet ledger.
+- **Rules enforced server-side** — domestic only, same airline + flight number + date, sellers can only list unused allowance, no transfers after check-in cutoff, per-passenger baggage caps, mandatory identity verification, and row-locked listings so the same kilograms can't be sold twice.
+- **Swappable integrations** — airline verification and payments sit behind interfaces (`AirlineAdapter`, `PaymentGateway`). Mock implementations are included; real partners plug in later without touching business logic.
+
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| Framework | Next.js 15 (App Router) + TypeScript |
+| Database | Postgres (Neon free tier) via Prisma |
+| Auth | JWT in httpOnly cookies (`jose`) + bcrypt |
+| UI | Tailwind CSS + custom components, Recharts, lucide-react |
+| Payments | Internal wallet ledger + mock gateway (Razorpay test mode drops in later) |
+| Hosting | Vercel Hobby (free) + GitHub |
+
+---
+
+## Local development
+
+### Prerequisites
+- Node.js 20+ and npm
+- A Postgres database (local, or a free Neon database)
+
+### Setup
+
+```bash
+# 1. Install dependencies
+npm install
+
+# 2. Configure environment
+cp .env.example .env
+#   then edit .env and set DATABASE_URL, DIRECT_URL and JWT_SECRET
+
+# 3. Create the schema and seed demo data
+npm run db:migrate      # creates tables (prisma migrate dev)
+npm run db:seed         # loads airlines, flights, demo users, listings
+
+# 4. Run
+npm run dev             # http://localhost:3000
+```
+
+### Demo accounts (created by the seed)
+
+| Role | Email | Password |
+|---|---|---|
+| Admin | `admin@luggageshare.test` | `Admin@123` |
+| Airline (IndiGo) | `partner@indigo.test` | `Partner@123` |
+| Seller | `rahul@luggageshare.test` | `Passenger@123` |
+| Buyer | `anita@luggageshare.test` | `Passenger@123` |
+| Passenger | `vikram@luggageshare.test` | `Passenger@123` |
+| Passenger | `priya@luggageshare.test` | `Passenger@123` |
+
+Rahul and Anita are seeded on the **same** flight (Rahul has a listing, Anita
+needs extra baggage), so you can demo a full buy → approve → check-in → release
+flow immediately. Passengers start with ₹10,000 of demo wallet balance.
+
+### Try the end-to-end flow
+1. Log in as **Anita**, go to **Buy**, purchase a few kg from Rahul's listing (pays from wallet into escrow).
+2. Log in as **partner@indigo.test**, go to **Approvals**, approve the transfer.
+3. Still as the airline, go to **Check-in** and check in both passengers.
+4. Escrow releases automatically — Rahul's wallet is credited, the airline gets commission, the platform keeps its fee.
+
+---
+
+## Deploying to Vercel (free) + GitHub
+
+### 1. Create a free Postgres database (Neon)
+1. Sign up at [neon.tech](https://neon.tech) and create a project.
+2. Copy the **pooled** connection string → this is your `DATABASE_URL`.
+3. Copy the **direct** (non-pooled) connection string → this is your `DIRECT_URL`. (On Neon it's the same host without `-pooler`.)
+
+### 2. Push to GitHub
+```bash
+git init
+git add .
+git commit -m "LuggageShare"
+git branch -M main
+git remote add origin https://github.com/<you>/luggageshare.git
+git push -u origin main
+```
+
+### 3. Import into Vercel
+1. Go to [vercel.com/new](https://vercel.com/new) and import the GitHub repo.
+2. Add environment variables (Project → Settings → Environment Variables):
+   - `DATABASE_URL` — Neon pooled string
+   - `DIRECT_URL` — Neon direct string
+   - `JWT_SECRET` — a long random string (`openssl rand -base64 48`)
+   - `NEXT_PUBLIC_APP_URL` — your Vercel URL (e.g. `https://luggageshare.vercel.app`)
+   - *(optional)* `RESEND_API_KEY` + `OTP_FROM_EMAIL` for real OTP emails; leave unset to run in demo OTP mode
+   - *(optional)* `CRON_SECRET` to protect the housekeeping cron endpoint
+3. Deploy. The build runs `prisma generate && next build` automatically.
+
+### 4. Initialise the production database
+Run once against your Neon database (from your machine, with the Neon URLs in `.env`):
+```bash
+npm run db:deploy       # applies migrations (prisma migrate deploy)
+npm run db:seed         # optional: load demo data
+```
+
+That's it — the app is live at your Vercel URL.
+
+---
+
+## How it works
+
+### Escrow state machine
+```
+INITIATED → PAID_HELD → AIRLINE_APPROVED → CHECKED_IN → RELEASED
+                 │              │
+                 └── REJECTED ──┴── REFUNDED / DISPUTED (admin-resolvable)
+```
+- **PAID_HELD** — buyer's funds move from available to held balance; listing weight is decremented under a `SELECT … FOR UPDATE` row lock.
+- **RELEASED** — triggered when both passengers are checked in; seller payout, airline commission and platform fee are posted as ledger entries.
+- **REFUNDED/REJECTED** — held funds return to the buyer and the listing weight is restored.
+
+### Notable modules
+| Path | Responsibility |
+|---|---|
+| `src/lib/escrow.ts` | Wallet ledger + escrow state machine (all money movement) |
+| `src/lib/pricing.ts` | Single source of truth for fee/commission/payout split |
+| `src/lib/matching.ts` | Pure buy/sell eligibility rules |
+| `src/lib/airline/adapter.ts` + `mock-adapter.ts` | Airline verification boundary |
+| `src/lib/payments/gateway.ts` + `mock-gateway.ts` | Payment gateway boundary |
+| `src/middleware.ts` | Edge role-based route protection |
+
+### Housekeeping cron
+`/api/cron/expire` expires listings past check-in cutoff and auto-refunds
+escrow that was never completed. Scheduled daily via `vercel.json` (daily is the
+Vercel Hobby limit). Protect it by setting `CRON_SECRET`.
+
+---
+
+## Scripts
+
+| Command | Description |
+|---|---|
+| `npm run dev` | Start the dev server |
+| `npm run build` | Production build (`prisma generate && next build`) |
+| `npm run db:migrate` | Create/apply a migration locally |
+| `npm run db:deploy` | Apply migrations (production) |
+| `npm run db:seed` | Seed demo data |
+| `npm run db:reset` | Drop, re-migrate and re-seed |
+
+---
+
+## Notes & deliberate scope
+
+This is a demo platform. To stay free and self-contained:
+- **Payments are simulated** with an internal wallet and a mock gateway. The full escrow/commission logic is real; only the external card/UPI charge is mocked. Swap in Razorpay test mode by implementing `PaymentGateway`.
+- **Airline verification is mocked** against a seeded `Reservation` table (no free public airline booking API exists). Implement `AirlineAdapter` for a real partner.
+- **OTP** is emailed via Resend if `RESEND_API_KEY` is set; otherwise it's logged and shown in the UI (demo mode).
+- **Fraud detection** is rule-based (duplicate PNR, weight caps, etc.), not ML.
